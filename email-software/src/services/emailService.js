@@ -4,6 +4,7 @@ import { config } from '../config.js';
 import { logEmail } from '../supabase.js';
 import { getWelcomeEmail } from '../emails/welcome.js';
 import { getUpsellEmail } from '../emails/upsell.js';
+import { crmEmailSent } from '../integrations/crm.js';
 
 // Transporter einmal erstellen (nicht pro E-Mail)
 const transporter = nodemailer.createTransport({
@@ -73,6 +74,7 @@ export async function sendWelcomeEmail(subscriber) {
   try {
     await sendEmail({ to: subscriber.email, subject, html, text, headers });
     await logEmail({ subscriberId: subscriber.id, emailType: 'welcome', subject, status: 'sent' });
+    crmEmailSent({ subscriber, emailType: 'welcome', subject }).catch(() => {});
     return { success: true };
   } catch (error) {
     console.error(`❌ Willkommens-E-Mail an ${subscriber.email} fehlgeschlagen:`, error.message);
@@ -102,6 +104,7 @@ export async function sendUpsellEmail(subscriber) {
   try {
     await sendEmail({ to: subscriber.email, subject, html, text, headers });
     await logEmail({ subscriberId: subscriber.id, emailType: 'upsell', subject, status: 'sent' });
+    crmEmailSent({ subscriber, emailType: 'upsell', subject }).catch(() => {});
     return { success: true };
   } catch (error) {
     console.error(`❌ Upsell-E-Mail an ${subscriber.email} fehlgeschlagen:`, error.message);

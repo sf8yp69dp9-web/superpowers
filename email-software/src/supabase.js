@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import { config } from './config.js';
+import { crmContactCreated, crmContactUpdated, crmContactUnsubscribed } from './integrations/crm.js';
 
 export const supabase = createClient(config.supabase.url, config.supabase.serviceKey, {
   auth: { persistSession: false }
@@ -23,6 +24,10 @@ export async function upsertSubscriber({ email, firstName, lastName, metadata = 
     .single();
 
   if (error) throw error;
+
+  // CRM synchronisieren (non-blocking)
+  if (data) crmContactCreated(data).catch(() => {});
+
   return data;
 }
 
@@ -104,6 +109,7 @@ export async function unsubscribeSubscriber(email) {
     .eq('email', email.toLowerCase().trim());
 
   if (error) throw error;
+  crmContactUnsubscribed({ email }).catch(() => {});
 }
 
 // Subscriber abmelden (per Token)
@@ -116,6 +122,7 @@ export async function unsubscribeByToken(token) {
     .single();
 
   if (error) throw error;
+  if (data) crmContactUnsubscribed(data).catch(() => {});
   return data;
 }
 
