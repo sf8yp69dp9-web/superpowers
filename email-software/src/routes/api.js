@@ -2,13 +2,16 @@ import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { config } from '../config.js';
 import {
-  upsertSubscriber,
+  createSubscriber,
+  confirmSubscriber,
   getSubscriberByEmail,
   unsubscribeSubscriber,
   unsubscribeByToken,
-  getInactiveSubscribers
+  getInactiveSubscribers,
+  exportSubscriberData,
+  anonymizeSubscriber
 } from '../supabase.js';
-import { sendWelcomeEmail, sendUpsellEmail, sendUpsellBatch } from '../services/emailService.js';
+import { sendConfirmationEmail, sendWelcomeEmail, sendUpsellEmail, sendUpsellBatch } from '../services/emailService.js';
 import { getWelcomeEmail } from '../emails/welcome.js';
 import { getUpsellEmail } from '../emails/upsell.js';
 
@@ -17,17 +20,22 @@ const router = Router();
 // ─── Rate Limiting ────────────────────────────────────────────────────────────
 
 const subscribeLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000, // 1 Stunde
+  windowMs: 60 * 60 * 1000,
   max: 10,
   message: { error: 'Zu viele Anfragen. Bitte warte eine Stunde.' },
-  standardHeaders: true,
-  legacyHeaders: false
+  standardHeaders: true, legacyHeaders: false
 });
 
 const emailLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 Minute
+  windowMs: 60 * 1000,
   max: 20,
   message: { error: 'Zu viele Anfragen. Bitte kurz warten.' }
+});
+
+const gdprLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 5,
+  message: { error: 'Zu viele Anfragen. Bitte warte eine Stunde.' }
 });
 
 // ─── Hilfsfunktionen ──────────────────────────────────────────────────────────
@@ -36,7 +44,12 @@ function isValidEmail(email) {
   return typeof email === 'string' && config.email_regex.test(email.trim());
 }
 
+function getClientIp(req) {
+  return req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || null;
+}
+
 // ─── POST /api/subscribe ──────────────────────────────────────────────────────
+// Double Opt-In: Bestätigungs-E-Mail senden, kein direktes Aktivieren
 router.post('/subscribe', subscribeLimiter, async (req, res) => {
   try {
     const { email, firstName, lastName } = req.body;
@@ -49,25 +62,49 @@ router.post('/subscribe', subscribeLimiter, async (req, res) => {
     }
 
     const existing = await getSubscriberByEmail(email);
-    if (existing && !existing.unsubscribed_at) {
+    if (existing && existing.is_confirmed && !existing.unsubscribed_at) {
       return res.status(409).json({ error: 'Diese E-Mail ist bereits registriert.' });
     }
 
-    const subscriber = await upsertSubscriber({
+    const subscriber = await createSubscriber({
       email,
       firstName: firstName?.trim().slice(0, 100),
-      lastName: lastName?.trim().slice(0, 100)
+      lastName: lastName?.trim().slice(0, 100),
+      consentSource: 'api',
+      consentIp: getClientIp(req)
     });
 
-    const emailResult = await sendWelcomeEmail(subscriber);
+    // Bestätigungs-E-Mail senden (Double Opt-In)
+    await sendConfirmationEmail(subscriber);
 
     res.status(201).json({
-      message: 'Erfolgreich angemeldet! Willkommens-E-Mail wurde gesendet.',
-      subscriberId: subscriber.id,
-      emailSent: emailResult.success
+      message: 'Bitte bestätige deine E-Mail-Adresse. Wir haben dir eine Bestätigungs-E-Mail gesendet.',
+      subscriberId: subscriber.id
     });
   } catch (error) {
     console.error('Fehler bei /subscribe:', error.message);
+    res.status(500).json({ error: 'Interner Serverfehler.' });
+  }
+});
+
+// ─── GET /api/confirm ─────────────────────────────────────────────────────────
+// Double Opt-In bestätigen + Welcome-Mail senden
+router.get('/confirm', async (req, res) => {
+  try {
+    const { token } = req.query;
+    if (!token) return res.status(400).json({ error: 'Token fehlt.' });
+
+    const subscriber = await confirmSubscriber(token);
+    if (!subscriber) {
+      return res.status(400).json({ error: 'Ungültiger oder bereits verwendeter Token.' });
+    }
+
+    // Willkommens-E-Mail erst nach Bestätigung senden
+    await sendWelcomeEmail(subscriber);
+
+    res.json({ message: 'E-Mail-Adresse bestätigt! Willkommen an Bord.' });
+  } catch (error) {
+    console.error('Fehler bei /confirm:', error.message);
     res.status(500).json({ error: 'Interner Serverfehler.' });
   }
 });
@@ -80,6 +117,7 @@ router.post('/welcome', emailLimiter, async (req, res) => {
 
     const subscriber = await getSubscriberByEmail(email);
     if (!subscriber) return res.status(404).json({ error: 'Subscriber nicht gefunden.' });
+    if (!subscriber.is_confirmed) return res.status(403).json({ error: 'Subscriber noch nicht bestätigt.' });
 
     const result = await sendWelcomeEmail(subscriber);
     res.json({ success: result.success });
@@ -96,6 +134,7 @@ router.post('/upsell', emailLimiter, async (req, res) => {
 
     const subscriber = await getSubscriberByEmail(email);
     if (!subscriber) return res.status(404).json({ error: 'Subscriber nicht gefunden.' });
+    if (!subscriber.is_confirmed) return res.status(403).json({ error: 'Subscriber noch nicht bestätigt.' });
 
     const result = await sendUpsellEmail(subscriber);
     res.json({ success: result.success });
@@ -125,8 +164,61 @@ router.post('/upsell/batch', async (req, res) => {
   }
 });
 
+// ─── DELETE /api/unsubscribe ──────────────────────────────────────────────────
+router.delete('/unsubscribe', async (req, res) => {
+  try {
+    const { email, token } = req.body;
+    const ip = getClientIp(req);
+
+    if (token) {
+      await unsubscribeByToken(token, ip);
+    } else if (isValidEmail(email)) {
+      await unsubscribeSubscriber(email, ip);
+    } else {
+      return res.status(400).json({ error: 'E-Mail oder Token erforderlich.' });
+    }
+
+    res.json({ message: 'Erfolgreich abgemeldet.' });
+  } catch (error) {
+    res.status(500).json({ error: 'Interner Serverfehler.' });
+  }
+});
+
+// ─── DSGVO: GET /api/gdpr/export ─────────────────────────────────────────────
+// Auskunftsrecht: alle gespeicherten Daten abrufen
+router.get('/gdpr/export', gdprLimiter, async (req, res) => {
+  try {
+    const { email } = req.query;
+    if (!isValidEmail(email)) return res.status(400).json({ error: 'Gültige E-Mail erforderlich.' });
+
+    const data = await exportSubscriberData(email);
+    if (!data) return res.status(404).json({ error: 'Keine Daten gefunden.' });
+
+    res.json(data);
+  } catch (error) {
+    console.error('Fehler bei /gdpr/export:', error.message);
+    res.status(500).json({ error: 'Interner Serverfehler.' });
+  }
+});
+
+// ─── DSGVO: DELETE /api/gdpr/delete ──────────────────────────────────────────
+// Recht auf Vergessenwerden: Daten anonymisieren
+router.delete('/gdpr/delete', gdprLimiter, async (req, res) => {
+  try {
+    const { email } = req.body;
+    if (!isValidEmail(email)) return res.status(400).json({ error: 'Gültige E-Mail erforderlich.' });
+
+    const result = await anonymizeSubscriber(email, getClientIp(req));
+    if (!result) return res.status(404).json({ error: 'Keine Daten gefunden.' });
+
+    res.json({ message: 'Alle personenbezogenen Daten wurden gelöscht.' });
+  } catch (error) {
+    console.error('Fehler bei /gdpr/delete:', error.message);
+    res.status(500).json({ error: 'Interner Serverfehler.' });
+  }
+});
+
 // ─── GET /api/preview ─────────────────────────────────────────────────────────
-// Test-E-Mail-Vorschau (HTML) ohne tatsächlichen Versand
 router.get('/preview', (req, res) => {
   const { type = 'welcome', firstName } = req.query;
   const appUrl = config.app.url;
@@ -144,7 +236,6 @@ router.get('/preview', (req, res) => {
 });
 
 // ─── POST /api/preview/send ───────────────────────────────────────────────────
-// Test-E-Mail an eigene Adresse senden
 router.post('/preview/send', emailLimiter, async (req, res) => {
   try {
     const { email, type = 'welcome', firstName } = req.body;
@@ -154,7 +245,8 @@ router.post('/preview/send', emailLimiter, async (req, res) => {
       id: 'preview',
       email,
       first_name: firstName || null,
-      unsubscribe_token: 'preview-token'
+      unsubscribe_token: 'preview-token',
+      is_confirmed: true
     };
 
     const result = type === 'upsell'
@@ -162,25 +254,6 @@ router.post('/preview/send', emailLimiter, async (req, res) => {
       : await sendWelcomeEmail(fakeSubscriber);
 
     res.json({ success: result.success });
-  } catch (error) {
-    res.status(500).json({ error: 'Interner Serverfehler.' });
-  }
-});
-
-// ─── DELETE /api/unsubscribe ──────────────────────────────────────────────────
-router.delete('/unsubscribe', async (req, res) => {
-  try {
-    const { email, token } = req.body;
-
-    if (token) {
-      await unsubscribeByToken(token);
-    } else if (isValidEmail(email)) {
-      await unsubscribeSubscriber(email);
-    } else {
-      return res.status(400).json({ error: 'E-Mail oder Token erforderlich.' });
-    }
-
-    res.json({ message: 'Erfolgreich abgemeldet.' });
   } catch (error) {
     res.status(500).json({ error: 'Interner Serverfehler.' });
   }

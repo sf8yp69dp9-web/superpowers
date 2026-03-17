@@ -2,6 +2,7 @@ import nodemailer from 'nodemailer';
 import { htmlToText } from 'html-to-text';
 import { config } from '../config.js';
 import { logEmail } from '../supabase.js';
+import { getConfirmationEmail } from '../emails/confirmation.js';
 import { getWelcomeEmail } from '../emails/welcome.js';
 import { getUpsellEmail } from '../emails/upsell.js';
 import { crmEmailSent } from '../integrations/crm.js';
@@ -54,6 +55,27 @@ function buildUnsubscribeUrl(subscriber) {
   const token = subscriber.unsubscribe_token;
   if (token) return `${config.app.url}/unsubscribe?token=${token}`;
   return `${config.app.url}/unsubscribe?email=${encodeURIComponent(subscriber.email)}`;
+}
+
+// ─── Double Opt-In Bestätigungs-E-Mail ───────────────────────────────────────
+
+export async function sendConfirmationEmail(subscriber) {
+  const confirmUrl = `${config.app.url}/api/confirm?token=${subscriber.confirmation_token}`;
+  const { subject, html, text } = getConfirmationEmail({
+    firstName: subscriber.first_name,
+    confirmUrl,
+    appUrl: config.app.url
+  });
+
+  try {
+    await sendEmail({ to: subscriber.email, subject, html, text });
+    await logEmail({ subscriberId: subscriber.id, emailType: 'confirmation', subject, status: 'sent' });
+    return { success: true };
+  } catch (error) {
+    console.error(`❌ Bestätigungs-E-Mail an ${subscriber.email} fehlgeschlagen:`, error.message);
+    await logEmail({ subscriberId: subscriber.id, emailType: 'confirmation', subject, status: 'failed', errorMessage: error.message });
+    return { success: false, error: error.message };
+  }
 }
 
 // ─── Willkommens-E-Mail ───────────────────────────────────────────────────────
