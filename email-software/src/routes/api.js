@@ -1,34 +1,64 @@
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
+import { config } from '../config.js';
 import {
   upsertSubscriber,
   getSubscriberByEmail,
   unsubscribeSubscriber,
+  unsubscribeByToken,
   getInactiveSubscribers
 } from '../supabase.js';
 import { sendWelcomeEmail, sendUpsellEmail, sendUpsellBatch } from '../services/emailService.js';
+import { getWelcomeEmail } from '../emails/welcome.js';
+import { getUpsellEmail } from '../emails/upsell.js';
 
 const router = Router();
 
+// ─── Rate Limiting ────────────────────────────────────────────────────────────
+
+const subscribeLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, // 1 Stunde
+  max: 10,
+  message: { error: 'Zu viele Anfragen. Bitte warte eine Stunde.' },
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+const emailLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 Minute
+  max: 20,
+  message: { error: 'Zu viele Anfragen. Bitte kurz warten.' }
+});
+
+// ─── Hilfsfunktionen ──────────────────────────────────────────────────────────
+
+function isValidEmail(email) {
+  return typeof email === 'string' && config.email_regex.test(email.trim());
+}
+
 // ─── POST /api/subscribe ──────────────────────────────────────────────────────
-// Neuen Subscriber anlegen + Willkommens-E-Mail senden
-router.post('/subscribe', async (req, res) => {
+router.post('/subscribe', subscribeLimiter, async (req, res) => {
   try {
     const { email, firstName, lastName } = req.body;
 
-    if (!email || !email.includes('@')) {
+    if (!isValidEmail(email)) {
       return res.status(400).json({ error: 'Gültige E-Mail-Adresse erforderlich.' });
     }
+    if (firstName && typeof firstName !== 'string') {
+      return res.status(400).json({ error: 'Ungültiger Vorname.' });
+    }
 
-    // Prüfen ob schon vorhanden
     const existing = await getSubscriberByEmail(email);
     if (existing && !existing.unsubscribed_at) {
       return res.status(409).json({ error: 'Diese E-Mail ist bereits registriert.' });
     }
 
-    // Subscriber anlegen
-    const subscriber = await upsertSubscriber({ email, firstName, lastName });
+    const subscriber = await upsertSubscriber({
+      email,
+      firstName: firstName?.trim().slice(0, 100),
+      lastName: lastName?.trim().slice(0, 100)
+    });
 
-    // Willkommens-E-Mail senden
     const emailResult = await sendWelcomeEmail(subscriber);
 
     res.status(201).json({
@@ -37,86 +67,134 @@ router.post('/subscribe', async (req, res) => {
       emailSent: emailResult.success
     });
   } catch (error) {
-    console.error('Fehler bei /subscribe:', error);
+    console.error('Fehler bei /subscribe:', error.message);
     res.status(500).json({ error: 'Interner Serverfehler.' });
   }
 });
 
 // ─── POST /api/welcome ────────────────────────────────────────────────────────
-// Willkommens-E-Mail manuell senden
-router.post('/welcome', async (req, res) => {
+router.post('/welcome', emailLimiter, async (req, res) => {
   try {
     const { email } = req.body;
-    if (!email) return res.status(400).json({ error: 'E-Mail erforderlich.' });
+    if (!isValidEmail(email)) return res.status(400).json({ error: 'Gültige E-Mail erforderlich.' });
 
     const subscriber = await getSubscriberByEmail(email);
     if (!subscriber) return res.status(404).json({ error: 'Subscriber nicht gefunden.' });
 
     const result = await sendWelcomeEmail(subscriber);
-    res.json({ success: result.success, message: 'Willkommens-E-Mail wurde gesendet.' });
+    res.json({ success: result.success });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: 'Interner Serverfehler.' });
   }
 });
 
 // ─── POST /api/upsell ─────────────────────────────────────────────────────────
-// Upsell-E-Mail an einzelnen Subscriber senden
-router.post('/upsell', async (req, res) => {
+router.post('/upsell', emailLimiter, async (req, res) => {
   try {
     const { email } = req.body;
-    if (!email) return res.status(400).json({ error: 'E-Mail erforderlich.' });
+    if (!isValidEmail(email)) return res.status(400).json({ error: 'Gültige E-Mail erforderlich.' });
 
     const subscriber = await getSubscriberByEmail(email);
     if (!subscriber) return res.status(404).json({ error: 'Subscriber nicht gefunden.' });
 
     const result = await sendUpsellEmail(subscriber);
-    res.json({ success: result.success, message: 'Upsell-E-Mail wurde gesendet.' });
+    res.json({ success: result.success });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: 'Interner Serverfehler.' });
   }
 });
 
 // ─── POST /api/upsell/batch ───────────────────────────────────────────────────
-// Upsell-E-Mails an alle inaktiven Subscriber senden
 router.post('/upsell/batch', async (req, res) => {
   try {
-    const daysInactive = Number(req.body.daysInactive || process.env.UPSELL_DAYS_INACTIVE || 30);
-    const limit = Math.min(Number(req.body.limit || 100), 500);
+    const daysInactive = Math.max(1, Number(req.body.daysInactive || config.upsell.daysInactive));
+    const limit = Math.min(Number(req.body.limit || config.upsell.batchLimit), 1000);
 
     const subscribers = await getInactiveSubscribers(daysInactive, limit);
     if (subscribers.length === 0) {
       return res.json({ message: 'Keine inaktiven Subscriber gefunden.', sent: 0, failed: 0 });
     }
 
-    console.log(`📤 Sende Upsell-Batch an ${subscribers.length} Subscriber...`);
+    console.log(`📤 Upsell-Batch: ${subscribers.length} Subscriber (${daysInactive} Tage inaktiv)`);
     const results = await sendUpsellBatch(subscribers);
 
-    res.json({
-      message: `Upsell-Batch abgeschlossen.`,
-      total: subscribers.length,
-      ...results
-    });
+    res.json({ total: subscribers.length, ...results });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    console.error('Fehler bei /upsell/batch:', error.message);
+    res.status(500).json({ error: 'Interner Serverfehler.' });
+  }
+});
+
+// ─── GET /api/preview ─────────────────────────────────────────────────────────
+// Test-E-Mail-Vorschau (HTML) ohne tatsächlichen Versand
+router.get('/preview', (req, res) => {
+  const { type = 'welcome', firstName } = req.query;
+  const appUrl = config.app.url;
+  const unsubscribeUrl = `${appUrl}/unsubscribe?token=preview-token`;
+
+  let result;
+  if (type === 'upsell') {
+    result = getUpsellEmail({ firstName, appUrl, unsubscribeUrl });
+  } else {
+    result = getWelcomeEmail({ firstName, appUrl, unsubscribeUrl });
+  }
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(result.html);
+});
+
+// ─── POST /api/preview/send ───────────────────────────────────────────────────
+// Test-E-Mail an eigene Adresse senden
+router.post('/preview/send', emailLimiter, async (req, res) => {
+  try {
+    const { email, type = 'welcome', firstName } = req.body;
+    if (!isValidEmail(email)) return res.status(400).json({ error: 'Gültige E-Mail erforderlich.' });
+
+    const fakeSubscriber = {
+      id: 'preview',
+      email,
+      first_name: firstName || null,
+      unsubscribe_token: 'preview-token'
+    };
+
+    const result = type === 'upsell'
+      ? await sendUpsellEmail(fakeSubscriber)
+      : await sendWelcomeEmail(fakeSubscriber);
+
+    res.json({ success: result.success });
+  } catch (error) {
+    res.status(500).json({ error: 'Interner Serverfehler.' });
   }
 });
 
 // ─── DELETE /api/unsubscribe ──────────────────────────────────────────────────
 router.delete('/unsubscribe', async (req, res) => {
   try {
-    const { email } = req.body;
-    if (!email) return res.status(400).json({ error: 'E-Mail erforderlich.' });
+    const { email, token } = req.body;
 
-    await unsubscribeSubscriber(email);
+    if (token) {
+      await unsubscribeByToken(token);
+    } else if (isValidEmail(email)) {
+      await unsubscribeSubscriber(email);
+    } else {
+      return res.status(400).json({ error: 'E-Mail oder Token erforderlich.' });
+    }
+
     res.json({ message: 'Erfolgreich abgemeldet.' });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: 'Interner Serverfehler.' });
   }
 });
 
 // ─── GET /api/status ─────────────────────────────────────────────────────────
-router.get('/status', (_req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+router.get('/status', async (_req, res) => {
+  const { pingDatabase } = await import('../supabase.js');
+  try {
+    await pingDatabase();
+    res.json({ status: 'ok', db: 'connected', timestamp: new Date().toISOString() });
+  } catch (err) {
+    res.status(503).json({ status: 'error', db: 'unreachable', error: err.message });
+  }
 });
 
 export default router;

@@ -1,61 +1,73 @@
-import 'dotenv/config';
+import './config.js'; // ENV-Validierung zuerst
 import express from 'express';
 import cron from 'node-cron';
+import { config } from './config.js';
 import apiRouter from './routes/api.js';
-import { getInactiveSubscribers } from './supabase.js';
+import { getInactiveSubscribers, unsubscribeByToken, unsubscribeSubscriber } from './supabase.js';
 import { sendUpsellBatch } from './services/emailService.js';
 
 const app = express();
-const PORT = process.env.PORT || 3000;
 
 // Middleware
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '10kb' })); // Request-Größe begrenzen
+app.use(express.urlencoded({ extended: false }));
 
-// Logging
+// Request Logging
 app.use((req, _res, next) => {
   console.log(`${new Date().toISOString()} ${req.method} ${req.path}`);
   next();
 });
 
-// Routes
+// API Routes
 app.use('/api', apiRouter);
 
-// Unsubscribe-Seite (GET für E-Mail Links)
+// ─── GET /unsubscribe – Token-basierte Abmeldung aus E-Mail-Links ─────────────
 app.get('/unsubscribe', async (req, res) => {
-  const { email } = req.query;
-  if (!email) {
-    return res.send('<h2>Keine E-Mail angegeben.</h2>');
-  }
+  const { token, email } = req.query;
+  const successHtml = `<!DOCTYPE html><html lang="de"><head><meta charset="UTF-8"><title>Abgemeldet</title>
+    <style>body{font-family:sans-serif;max-width:480px;margin:80px auto;text-align:center;color:#555;}
+    h2{color:#333;}a{color:#667eea;}</style></head><body>
+    <h2>&#10003; Erfolgreich abgemeldet</h2>
+    <p>Du wirst keine weiteren E-Mails von uns erhalten.</p>
+    <p><a href="${config.app.url}">Zur&uuml;ck zur Startseite</a></p>
+    </body></html>`;
+
+  const errorHtml = `<!DOCTYPE html><html lang="de"><head><meta charset="UTF-8"><title>Fehler</title></head>
+    <body style="font-family:sans-serif;max-width:480px;margin:80px auto;text-align:center;">
+    <h2>Ungültiger Abmelde-Link</h2>
+    <p>Dieser Link ist nicht mehr gültig. Bitte antworte direkt auf eine unserer E-Mails.</p>
+    </body></html>`;
 
   try {
-    const { unsubscribeSubscriber } = await import('./supabase.js');
-    await unsubscribeSubscriber(email);
-    res.send(`
-      <!DOCTYPE html>
-      <html lang="de">
-      <head><meta charset="UTF-8"><title>Abgemeldet</title>
-      <style>body{font-family:sans-serif;max-width:500px;margin:80px auto;text-align:center;color:#555;}
-      h2{color:#333;}a{color:#764ba2;}</style></head>
-      <body>
-        <h2>Erfolgreich abgemeldet</h2>
-        <p>Du wirst keine weiteren E-Mails von uns erhalten.</p>
-        <p><a href="/">Zurück zur Startseite</a></p>
-      </body></html>
-    `);
-  } catch (err) {
-    res.status(500).send('<h2>Fehler beim Abmelden. Bitte versuche es erneut.</h2>');
+    if (token && token !== 'preview-token') {
+      await unsubscribeByToken(token);
+    } else if (email) {
+      await unsubscribeSubscriber(decodeURIComponent(email));
+    } else {
+      return res.status(400).send(errorHtml);
+    }
+    res.send(successHtml);
+  } catch {
+    res.status(400).send(errorHtml);
   }
 });
 
-// ─── Cron Jobs ────────────────────────────────────────────────────────────────
+// ─── Cron Job: Täglicher Upsell-Batch ────────────────────────────────────────
+let cronRunning = false; // Verhindert parallele Ausführung
 
-// Upsell-E-Mails: täglich um 10:00 Uhr
-cron.schedule('0 10 * * *', async () => {
-  console.log('⏰ Cron: Starte täglichen Upsell-Batch...');
+cron.schedule(config.upsell.cronSchedule, async () => {
+  if (cronRunning) {
+    console.log('⏭️  Cron übersprungen (vorheriger Lauf noch aktiv)');
+    return;
+  }
+  cronRunning = true;
+  console.log(`⏰ Cron: Starte Upsell-Batch (${new Date().toISOString()})`);
+
   try {
-    const daysInactive = Number(process.env.UPSELL_DAYS_INACTIVE || 30);
-    const subscribers = await getInactiveSubscribers(daysInactive, 100);
+    const subscribers = await getInactiveSubscribers(
+      config.upsell.daysInactive,
+      config.upsell.batchLimit
+    );
 
     if (subscribers.length === 0) {
       console.log('ℹ️  Keine inaktiven Subscriber gefunden.');
@@ -63,31 +75,35 @@ cron.schedule('0 10 * * *', async () => {
     }
 
     const results = await sendUpsellBatch(subscribers);
-    console.log(`✅ Upsell-Batch: ${results.sent} gesendet, ${results.failed} fehlgeschlagen`);
+    console.log(`✅ Cron fertig: ${results.sent} gesendet, ${results.failed} fehlgeschlagen`);
   } catch (err) {
     console.error('❌ Cron-Fehler:', err.message);
+  } finally {
+    cronRunning = false;
   }
-}, { timezone: 'Europe/Berlin' });
+}, { timezone: config.upsell.cronTimezone });
 
-// ─── Start ────────────────────────────────────────────────────────────────────
-
-app.listen(PORT, () => {
+// ─── Server starten ───────────────────────────────────────────────────────────
+app.listen(config.app.port, () => {
   console.log(`
 ╔════════════════════════════════════════╗
-║        📧 Email Software               ║
+║        Email Software v2               ║
 ║        Powered by Supabase             ║
 ╠════════════════════════════════════════╣
-║  Server läuft auf Port ${PORT}           ║
-║  Cron: Upsell täglich um 10:00 Uhr    ║
+║  Port:  ${config.app.port}                          ║
+║  URL:   ${config.app.url.padEnd(31)}║
+║  Cron:  ${config.upsell.cronSchedule.padEnd(31)}║
 ╚════════════════════════════════════════╝
 
-API Endpunkte:
-  POST /api/subscribe      → Anmelden + Willkommens-Email
-  POST /api/welcome        → Willkommens-Email senden
-  POST /api/upsell         → Upsell-Email (einzeln)
-  POST /api/upsell/batch   → Upsell-Batch (alle inaktiven)
-  DELETE /api/unsubscribe  → Abmelden
-  GET  /api/status         → Health Check
+  POST /api/subscribe         → Anmelden + Welcome-Mail
+  POST /api/welcome           → Welcome-Mail senden
+  POST /api/upsell            → Upsell-Mail (einzeln)
+  POST /api/upsell/batch      → Upsell-Batch (alle inaktiven)
+  GET  /api/preview?type=...  → HTML-Vorschau
+  POST /api/preview/send      → Test-Mail senden
+  DELETE /api/unsubscribe     → Abmelden
+  GET  /api/status            → Health Check (inkl. DB)
+  GET  /unsubscribe?token=... → Abmelde-Link aus E-Mails
   `);
 });
 

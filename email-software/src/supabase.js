@@ -1,14 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
-import 'dotenv/config';
+import { config } from './config.js';
 
-const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseKey = process.env.SUPABASE_SERVICE_KEY;
-
-if (!supabaseUrl || !supabaseKey) {
-  throw new Error('SUPABASE_URL und SUPABASE_SERVICE_KEY müssen in .env gesetzt sein');
-}
-
-export const supabase = createClient(supabaseUrl, supabaseKey, {
+export const supabase = createClient(config.supabase.url, config.supabase.serviceKey, {
   auth: { persistSession: false }
 });
 
@@ -19,8 +12,8 @@ export async function upsertSubscriber({ email, firstName, lastName, metadata = 
     .upsert(
       {
         email: email.toLowerCase().trim(),
-        first_name: firstName,
-        last_name: lastName,
+        first_name: firstName || null,
+        last_name: lastName || null,
         last_active_at: new Date().toISOString(),
         metadata
       },
@@ -42,21 +35,50 @@ export async function getSubscriberByEmail(email) {
     .single();
 
   if (error && error.code !== 'PGRST116') throw error;
-  return data;
+  return data || null;
 }
 
-// Inaktive Subscriber für Upsell holen
-export async function getInactiveSubscribers(daysInactive = 30, limit = 100) {
+// Subscriber per Abmelde-Token holen
+export async function getSubscriberByToken(token) {
+  const { data, error } = await supabase
+    .from('subscribers')
+    .select('*')
+    .eq('unsubscribe_token', token)
+    .single();
+
+  if (error && error.code !== 'PGRST116') throw error;
+  return data || null;
+}
+
+// Inaktive Subscriber für Upsell holen (dynamische Abfrage – kein View)
+export async function getInactiveSubscribers(daysInactive = 30, limit = 200) {
   const cutoffDate = new Date();
   cutoffDate.setDate(cutoffDate.getDate() - daysInactive);
 
+  // Letzte Upsell-E-Mail vor mindestens 14 Tagen gesendet (oder noch nie)
+  const upsellCutoff = new Date();
+  upsellCutoff.setDate(upsellCutoff.getDate() - 14);
+
   const { data, error } = await supabase
-    .from('inactive_subscribers')
-    .select('*')
+    .from('subscribers')
+    .select(`
+      *,
+      email_logs!left(sent_at, email_type)
+    `)
+    .eq('is_active', true)
+    .is('unsubscribed_at', null)
+    .lt('last_active_at', cutoffDate.toISOString())
     .limit(limit);
 
   if (error) throw error;
-  return data || [];
+
+  // Clientseitig: Nur Subscriber ohne kürzlichen Upsell behalten
+  return (data || []).filter(s => {
+    const recentUpsell = (s.email_logs || [])
+      .filter(l => l.email_type === 'upsell')
+      .some(l => new Date(l.sent_at) > upsellCutoff);
+    return !recentUpsell;
+  }).map(({ email_logs: _logs, ...s }) => s); // email_logs-Join aus Ergebnis entfernen
 }
 
 // E-Mail Log eintragen
@@ -71,25 +93,10 @@ export async function logEmail({ subscriberId, emailType, subject, status = 'sen
       error_message: errorMessage || null
     });
 
-  if (error) throw error;
+  if (error) console.error('Fehler beim E-Mail-Log:', error.message);
 }
 
-// Letzten Versand-Zeitpunkt für einen Typ prüfen
-export async function getLastEmailSent(subscriberId, emailType) {
-  const { data, error } = await supabase
-    .from('email_logs')
-    .select('sent_at')
-    .eq('subscriber_id', subscriberId)
-    .eq('email_type', emailType)
-    .order('sent_at', { ascending: false })
-    .limit(1)
-    .single();
-
-  if (error && error.code !== 'PGRST116') throw error;
-  return data?.sent_at || null;
-}
-
-// Subscriber abmelden
+// Subscriber abmelden (per E-Mail)
 export async function unsubscribeSubscriber(email) {
   const { error } = await supabase
     .from('subscribers')
@@ -97,4 +104,23 @@ export async function unsubscribeSubscriber(email) {
     .eq('email', email.toLowerCase().trim());
 
   if (error) throw error;
+}
+
+// Subscriber abmelden (per Token)
+export async function unsubscribeByToken(token) {
+  const { data, error } = await supabase
+    .from('subscribers')
+    .update({ is_active: false, unsubscribed_at: new Date().toISOString() })
+    .eq('unsubscribe_token', token)
+    .select('email')
+    .single();
+
+  if (error) throw error;
+  return data;
+}
+
+// DB-Verbindung testen
+export async function pingDatabase() {
+  const { error } = await supabase.from('subscribers').select('id').limit(1);
+  if (error && error.code !== 'PGRST116') throw error;
 }
